@@ -19,6 +19,7 @@ import os
 import re
 import time
 import uuid
+import zlib
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
@@ -61,10 +62,137 @@ HTTP_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 _search_cache: Dict[tuple, tuple[float, List[Dict[str, Any]]]] = {}
 _rate_limited_until = 0.0
 _download_locks: Dict[str, asyncio.Lock] = {}
+_local_library_cache: Dict[str, tuple[int, int, Dict[str, Any]]] = {}
+
+LOCAL_BROLL_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv"}
+LOCAL_BROLL_ID_OFFSET = 1_000_000_000
+
+
+def local_broll_dir() -> Optional[Path]:
+    raw = get_config().local_broll_dir
+    if not raw:
+        return None
+    path = Path(raw)
+    return path if path.is_dir() else None
+
+
+def local_broll_configured() -> bool:
+    return local_broll_dir() is not None
 
 
 def broll_configured() -> bool:
-    return bool(get_config().pexels_api_key)
+    return bool(get_config().pexels_api_key or local_broll_configured())
+
+
+def _local_video_id(rel_posix: str) -> int:
+    return LOCAL_BROLL_ID_OFFSET + (zlib.crc32(rel_posix.encode("utf-8")) % 1_000_000_000)
+
+
+def _scan_local_broll_library() -> List[Dict[str, Any]]:
+    """Index video files in ``LOCAL_BROLL_DIR`` with cached ffprobe metadata."""
+    from .media.ffmpeg import ffprobe_duration, ffprobe_video_size
+
+    root = local_broll_dir()
+    if root is None:
+        return []
+
+    items: List[Dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in LOCAL_BROLL_EXTENSIONS:
+            continue
+        if path.name.startswith("."):
+            continue
+        try:
+            stat = path.stat()
+            rel_posix = path.relative_to(root).as_posix()
+        except OSError:
+            continue
+        seen_keys.add(rel_posix)
+        cached = _local_library_cache.get(rel_posix)
+        if cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+            items.append(cached[2])
+            continue
+        try:
+            width, height = ffprobe_video_size(path)
+            duration = ffprobe_duration(path)
+        except Exception:
+            continue
+        if width <= 0 or height <= 0 or duration <= 0:
+            continue
+        vid = _local_video_id(rel_posix)
+        # Turn folder names + filename stem into searchable words.
+        stem_path = path.relative_to(root).with_suffix("").as_posix()
+        description = " ".join(re.findall(r"[a-z0-9]+", stem_path.lower()))
+        entry: Dict[str, Any] = {
+            "provider": "local",
+            "id": vid,
+            "width": int(width),
+            "height": int(height),
+            "duration": float(duration),
+            "url": "",
+            "image": f"{os.getenv('LOCAL_BROLL_PUBLIC_API_URL', 'http://localhost:8000').rstrip('/')}/broll/thumbnail/{vid}.jpg",
+            "user": {"name": "Local Library"},
+            "description": description,
+            "local_path": path,
+            "video_files": [
+                {
+                    "link": f"local://broll/{vid}/{int(width)}x{int(height)}.mp4",
+                    "width": int(width),
+                    "height": int(height),
+                    "file_type": "video/mp4",
+                }
+            ],
+        }
+        _local_library_cache[rel_posix] = (stat.st_mtime_ns, stat.st_size, entry)
+        items.append(entry)
+
+    for stale in set(_local_library_cache) - seen_keys:
+        _local_library_cache.pop(stale, None)
+    return items
+
+
+def find_local_video_by_id(video_id: int) -> Optional[Path]:
+    for item in _scan_local_broll_library():
+        if int(item["id"]) == int(video_id):
+            path = item.get("local_path")
+            if isinstance(path, Path) and path.is_file():
+                return path
+    return None
+
+
+async def search_local_videos(
+    query: str,
+    orientation: str = "portrait",
+    per_page: int = SEARCH_RESULTS_PER_QUERY,
+    page: int = 1,
+) -> List[Dict[str, Any]]:
+    """Search ``LOCAL_BROLL_DIR`` by filename/folder keywords, preferring ``orientation``."""
+    items = await asyncio.to_thread(_scan_local_broll_library)
+    if not items:
+        return []
+    cleaned_query = " ".join((query or "").split())[:80]
+    query_words = _content_words(cleaned_query) or set(_tokens(cleaned_query))
+
+    scored: List[tuple[int, int, str, Dict[str, Any]]] = []
+    for item in items:
+        orient_rank = 1 if _matches_orientation(item["width"], item["height"], orientation) else 0
+        if not query_words:
+            scored.append((1, orient_rank, item["description"], item))
+            continue
+        score = footage_relevance(item, cleaned_query)
+        if score <= 0:
+            # Also check raw tokens in case a word was filtered as generic.
+            desc_tokens = set(_tokens(item.get("description") or ""))
+            score = sum(1 for q in query_words if any(_same_word(q, d) for d in desc_tokens))
+        if score <= 0:
+            continue
+        scored.append((score, orient_rank, item["description"], item))
+
+    # Best keyword match first; ties prefer matching orientation (e.g. portrait before wide).
+    scored.sort(key=lambda row: (-row[0], -row[1], row[2]))
+    start = max(0, (page - 1) * per_page)
+    return [row[3] for row in scored[start : start + per_page]]
 
 
 def broll_cache_dir() -> Path:
@@ -191,6 +319,7 @@ def choose_video(
     """
     used = set(used_ids)
     best, best_score = None, -1
+    best_oriented = -1
     for video in videos:
         if video.get("id") in used:
             continue
@@ -201,7 +330,9 @@ def choose_video(
             continue
         if duration < min_duration:
             continue
-        if width and height and not _matches_orientation(width, height, orientation):
+        is_local = video.get("provider") == "local"
+        orient_ok = 1 if (not width or not height or _matches_orientation(width, height, orientation)) else 0
+        if not is_local and not orient_ok:
             continue
         if not query:
             return video
@@ -215,8 +346,11 @@ def choose_video(
         if reason:
             logger.info("Skipping B-roll %s for %r: %s", video.get("id"), query, reason)
             continue
-        if score > best_score:
-            best, best_score = video, score
+        if is_local and score <= 0:
+            continue
+        # Prefer matching orientation first, then higher keyword score.
+        if (orient_ok, score) > (best_oriented, best_score):
+            best, best_score, best_oriented = video, score, orient_ok
     return best
 
 
@@ -427,6 +561,13 @@ async def _download(url: str, destination: Path) -> bool:
 
 async def ensure_broll_file(entry: Dict[str, Any]) -> Optional[Path]:
     """Local copy of a placement's footage, downloading it when not cached."""
+    file_url = str(entry.get("file_url") or "")
+    try:
+        vid = int(entry.get("pexels_id") or 0)
+    except (TypeError, ValueError):
+        vid = 0
+    if entry.get("provider") == "local" or file_url.startswith("local://broll/") or vid >= LOCAL_BROLL_ID_OFFSET:
+        return await asyncio.to_thread(find_local_video_by_id, vid)
     try:
         path = broll_file_path(entry)
     except (KeyError, TypeError, ValueError):
@@ -572,7 +713,9 @@ async def _source_cue(
     session: BRollSession,
 ) -> Optional[Dict[str, Any]]:
     for query in dict.fromkeys(q for q in (cue["query"], cue.get("fallback_query")) if q):
-        videos = await search_pexels_videos(query, orientation)
+        videos = await search_local_videos(query, orientation) if local_broll_configured() else []
+        if not videos and get_config().pexels_api_key:
+            videos = await search_pexels_videos(query, orientation)
         video = choose_video(
             videos,
             cue["duration"] + 0.5,
@@ -588,11 +731,12 @@ async def _source_cue(
             continue
         session.used_ids.add(video["id"])
         user = video.get("user") or {}
+        provider = video.get("provider") or "pexels"
         return {
             "start": cue["start"],
             "duration": cue["duration"],
             "query": query,
-            "provider": "pexels",
+            "provider": provider,
             "pexels_id": int(video["id"]),
             "pexels_url": video.get("url"),
             "file_url": chosen["link"],
@@ -713,9 +857,9 @@ def shift_broll_placements(
 
 
 def footage_from_video(video: Dict[str, Any], target_short_side: int, orientation: str) -> Optional[Dict[str, Any]]:
-    """Editor footage (``BRollFootage`` fields) for a Pexels video, or None."""
+    """Editor footage (``BRollFootage`` fields) for a Pexels or local video, or None."""
     chosen = pick_video_file(video, target_short_side, orientation)
-    if not chosen or not str(chosen["link"]).startswith("https://videos.pexels.com/"):
+    if not chosen or not str(chosen["link"]).startswith(("https://videos.pexels.com/", "local://broll/")):
         return None
     try:
         duration = float(video.get("duration") or 0)
@@ -724,8 +868,9 @@ def footage_from_video(video: Dict[str, Any], target_short_side: int, orientatio
     if duration <= 0:
         return None
     user = video.get("user") or {}
+    provider = video.get("provider") or "pexels"
     return {
-        "provider": "pexels",
+        "provider": provider,
         "id": int(video["id"]),
         "width": chosen["width"],
         "height": chosen["height"],
@@ -740,7 +885,9 @@ def footage_from_video(video: Dict[str, Any], target_short_side: int, orientatio
 async def search_footage(
     query: str, orientation: str = "portrait", target_short_side: int = 1080, page: int = 1
 ) -> List[Dict[str, Any]]:
-    videos = await search_pexels_videos(query, orientation, per_page=18, page=page)
+    videos = await search_local_videos(query, orientation, per_page=18, page=page) if local_broll_configured() else []
+    if not videos and get_config().pexels_api_key:
+        videos = await search_pexels_videos(query, orientation, per_page=18, page=page)
     results = []
     for video in videos:
         footage = footage_from_video(video, target_short_side, orientation)
@@ -772,6 +919,9 @@ async def fetch_pexels_video(video_id: int) -> Optional[Dict[str, Any]]:
 
 async def ensure_footage_file(footage: Dict[str, Any]) -> Optional[Path]:
     """Local copy of editor footage; re-resolves the link if the stored one fails."""
+    local_path = await asyncio.to_thread(find_local_video_by_id, int(footage["id"]))
+    if local_path is not None:
+        return local_path
     entry = {
         "pexels_id": footage["id"],
         "width": footage["width"],
@@ -810,8 +960,9 @@ def placement_to_editor_clip(placement: Dict[str, Any], index: int, clip_duratio
         fade_in = placement.get("fade_in", True) is not False
         fade_out = placement.get("fade_out", True) is not False
         minimum = BROLL_MIN_SECONDS if fade_in and fade_out else BROLL_CONTINUATION_MIN_SECONDS
-        if end - start < minimum - TIME_EPSILON or not file_url.startswith("https://videos.pexels.com/"):
+        if end - start < minimum - TIME_EPSILON or not file_url.startswith(("https://videos.pexels.com/", "local://broll/")):
             return None
+        provider = placement.get("provider") or ("local" if file_url.startswith("local://broll/") else "pexels")
         return {
             "id": f"broll-{index}-{int(placement['pexels_id'])}",
             "start": round(start, 3),
@@ -822,7 +973,7 @@ def placement_to_editor_clip(placement: Dict[str, Any], index: int, clip_duratio
             "fadeOut": fade_out,
             "fadeDuration": placement.get("fade_duration"),
             "footage": {
-                "provider": "pexels",
+                "provider": provider,
                 "id": int(placement["pexels_id"]),
                 "width": int(placement["width"]),
                 "height": int(placement["height"]),
@@ -846,7 +997,7 @@ def editor_piece_to_placement(piece: Dict[str, Any]) -> Dict[str, Any]:
         "duration": round(piece["duration"], 3),
         "footage_offset": round(piece.get("offset") or 0.0, 3),
         "query": piece.get("query") or "",
-        "provider": "pexels",
+        "provider": footage.get("provider") or "pexels",
         "pexels_id": footage["id"],
         "pexels_url": footage.get("pageUrl"),
         "file_url": footage["fileUrl"],

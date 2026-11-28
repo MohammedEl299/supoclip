@@ -395,11 +395,71 @@ async def get_caption_templates(include: str | None = None):
 @router.get("/broll/status")
 async def get_broll_status():
     """Return whether B-roll integrations are configured."""
+    from ...broll import broll_configured, local_broll_configured
+
     config = get_config()
+    provider = (
+        "local"
+        if local_broll_configured()
+        else ("pexels" if config.pexels_api_key else None)
+    )
     return {
-        "configured": bool(config.pexels_api_key),
-        "provider": "pexels" if config.pexels_api_key else None,
+        "configured": broll_configured(),
+        "provider": provider,
     }
+
+
+@router.get("/broll/thumbnail/{video_id}.jpg")
+async def get_local_broll_thumbnail(video_id: int):
+    """Extract and serve a cached JPEG frame for a local B-roll clip."""
+    import asyncio
+    import subprocess
+    from fastapi.responses import FileResponse
+    from ...broll import broll_cache_dir, find_local_video_by_id
+
+    path = await asyncio.to_thread(find_local_video_by_id, video_id)
+    if path is None:
+        raise HTTPException(status_code=404, detail="Thumbnail not found")
+
+    cache_dir = broll_cache_dir()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    thumb_path = cache_dir / f"thumb_{video_id}.jpg"
+
+    if not thumb_path.is_file() or thumb_path.stat().st_mtime < path.stat().st_mtime:
+        def _extract() -> bool:
+            for seek in ("0.5", "0"):
+                proc = subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-ss",
+                        seek,
+                        "-i",
+                        str(path),
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        "scale=360:-2",
+                        "-q:v",
+                        "5",
+                        str(thumb_path),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if proc.returncode == 0 and thumb_path.is_file() and thumb_path.stat().st_size > 0:
+                    return True
+            return False
+
+        ok = await asyncio.to_thread(_extract)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Could not generate thumbnail")
+
+    return FileResponse(
+        thumb_path,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
 
 
 def _idempotency_key(request: Request) -> str | None:

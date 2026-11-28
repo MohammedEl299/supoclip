@@ -56,6 +56,7 @@ class Config:
             os.getenv("SONIOX_REQUEST_TIMEOUT_SECONDS", "60")
         )))
         self.pexels_api_key = self._get_runtime_setting("PEXELS_API_KEY")
+        self.local_broll_dir = os.getenv("LOCAL_BROLL_DIR", "").strip()
         self.apify_api_token = self._get_runtime_setting("APIFY_API_TOKEN")
         self.rapidapi_youtube_api_key = self._get_optional_env("RAPIDAPI_YOUTUBE_API_KEY")
         self.rapidapi_youtube_timeout_seconds = int(

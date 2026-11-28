@@ -1,0 +1,18 @@
+services:
+  frontend:
+    volumes: !reset []
+  backend:
+    volumes:
+      - ./broll_library:/app/broll_library:ro
+    environment:
+      - LOCAL_BROLL_DIR=/app/broll_library
+  worker:
+    volumes:
+      - ./broll_library:/app/broll_library:ro
+    environment:
+      - LOCAL_BROLL_DIR=/app/broll_library
+  ai-worker:
+    volumes:
+      - ./broll_library:/app/broll_library:ro
+    environment:
+      - LOCAL_BROLL_DIR=/app/broll_library
