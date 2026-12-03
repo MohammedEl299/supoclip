@@ -11,6 +11,8 @@ services:
       - ./broll_library:/app/broll_library:ro
     environment:
       - LOCAL_BROLL_DIR=/app/broll_library
+    healthcheck:
+      timeout: 30s
   ai-worker:
     volumes:
       - ./broll_library:/app/broll_library:ro

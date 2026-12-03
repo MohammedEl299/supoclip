@@ -1923,16 +1923,18 @@ async def apply_task_settings(
         )
         if turns_fx_on and not await _dynamic_edits_enabled(db, request, task_record["user_id"]):
             raise _dynamic_edits_not_available()
-        # Clips that already carry dynamic edits re-render on the worker too, even
-        # into a legacy look. Route unit tests without a database skip the lookup.
+        # Re-render on the video worker whenever a queue is configured (and always for FX
+        # tasks), so multi-clip restyles don't block the HTTP request past proxy timeouts.
+        queue = getattr(request.app.state, "queue_adapter", None)
         fx_job = None
         if apply_to_existing and (
-            fx_active(target_style, caption_template)
+            queue is not None
+            or fx_active(target_style, caption_template)
             or (db is not None and await task_service.task_repo.has_fx_clips(db, task_id))
         ):
             fx_job = FxClipJobRequest(
                 user_id=task_record["user_id"],
-                queue=getattr(request.app.state, "queue_adapter", None),
+                queue=queue,
             )
         # Like cleanup below: an omitted flag keeps the task's B-roll setting,
         # so a styling-only update doesn't strip B-roll from every clip.

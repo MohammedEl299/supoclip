@@ -265,15 +265,47 @@ def _update_call(service):
     return call.args, call.kwargs
 
 
-async def test_settings_without_fx_is_the_legacy_call(settings_route, flag):
+async def test_settings_without_fx_queues_worker_job_when_queue_configured(settings_route, flag):
     response, service, saved = await settings_route(
-        {"caption_template": "default"}, {"caption_template": "neon", "apply_to_existing": True}
+        {"caption_template": "default"},
+        {"caption_template": "neon", "apply_to_existing": True},
+        queued=True,
     )
 
-    assert response.status_code == 200, response.text
+    assert response.status_code == 202, response.text
     args, kwargs = _update_call(service)
     assert args[4] == "neon" and args[6] is True
-    assert kwargs == {}   # no edit_style, no fx_job: byte-identical to before
+    assert kwargs["fx_job"].user_id == "owner-1"
+    saved.assert_not_awaited()
+    flag.mock.assert_not_awaited()
+
+
+async def test_settings_without_fx_falls_back_to_sync_when_no_queue(monkeypatch, flag):
+    record = {
+        "id": "task-1", "user_id": "owner-1", "source_type": "youtube",
+        "source_url": "https://youtu.be/x", "include_broll": False, "caption_template": "default",
+    }
+    service = _SettingsService(record, has_fx_clips=False, queued=False)
+    saved = AsyncMock()
+    monkeypatch.setattr(tasks, "TaskService", lambda _db: service)
+    monkeypatch.setattr(tasks, "_require_task_owner", AsyncMock(return_value=record))
+    monkeypatch.setattr(tasks, "_load_task_source_metadata", AsyncMock(return_value={"output_format": "vertical"}))
+    monkeypatch.setattr(tasks, "_save_task_source_metadata", saved)
+
+    app = FastAPI()
+    app.include_router(tasks.router)
+    app.dependency_overrides[tasks.get_db] = lambda: None
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        response = await client.post(
+            "/tasks/task-1/settings",
+            json={"caption_template": "neon", "apply_to_existing": True},
+        )
+
+    assert response.status_code == 200, response.text
+    _, kwargs = _update_call(service)
+    assert kwargs == {}
     saved.assert_awaited_once()
     flag.mock.assert_not_awaited()
 
@@ -420,21 +452,20 @@ async def test_settings_fx_clips_re_render_on_the_worker_even_into_a_legacy_look
     )
 
     assert response.status_code == 202, response.text
-    service.task_repo.has_fx_clips.assert_awaited_once()
     assert "fx_job" in _update_call(service)[1]
 
 
-async def test_settings_legacy_clips_and_target_stay_synchronous_with_a_database(settings_route):
+async def test_settings_legacy_clips_and_target_also_queue_with_a_database(settings_route):
     response, service, saved = await settings_route(
         {"caption_template": "hormozi"},
         {"caption_template": "tiktok", "apply_to_existing": True},
         db=object(),
+        queued=True,
     )
 
-    assert response.status_code == 200
-    service.task_repo.has_fx_clips.assert_awaited_once()
-    assert _update_call(service)[1] == {}
-    saved.assert_awaited_once()
+    assert response.status_code == 202
+    assert "fx_job" in _update_call(service)[1]
+    saved.assert_not_awaited()
 
 
 async def test_settings_without_apply_to_existing_only_stores(settings_route, flag):
